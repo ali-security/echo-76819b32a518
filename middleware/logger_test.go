@@ -64,25 +64,29 @@ func TestLoggerIPAddress(t *testing.T) {
 	buf := new(bytes.Buffer)
 	e.Logger.SetOutput(buf)
 	ip := "127.0.0.1"
+	peerIP := "192.0.2.1"
 	h := Logger()(func(c echo.Context) error {
 		return c.String(http.StatusOK, "test")
 	})
 
-	// With X-Real-IP
+	// X-Real-IP is ignored without a trusted IPExtractor
 	req.Header.Add(echo.HeaderXRealIP, ip)
 	h(c)
-	assert.Contains(t, buf.String(), ip)
+	assert.Contains(t, buf.String(), peerIP)
+	assert.NotContains(t, buf.String(), ip)
 
-	// With X-Forwarded-For
+	// X-Forwarded-For is ignored without a trusted IPExtractor
 	buf.Reset()
 	req.Header.Del(echo.HeaderXRealIP)
 	req.Header.Add(echo.HeaderXForwardedFor, ip)
 	h(c)
-	assert.Contains(t, buf.String(), ip)
+	assert.Contains(t, buf.String(), peerIP)
+	assert.NotContains(t, buf.String(), ip)
 
 	buf.Reset()
 	h(c)
-	assert.Contains(t, buf.String(), ip)
+	assert.Contains(t, buf.String(), peerIP)
+	assert.NotContains(t, buf.String(), ip)
 }
 
 func TestLoggerTemplate(t *testing.T) {
@@ -126,7 +130,8 @@ func TestLoggerTemplate(t *testing.T) {
 		"secret-form":                          false,
 		"hexvalue":                             false,
 		"GET":                                  true,
-		"127.0.0.1":                            true,
+		"127.0.0.1":                            false,
+		"192.0.2.1":                            true,
 		"\"path\":\"/users/1\"":                true,
 		"\"route\":\"/users/:id\"":             true,
 		"\"uri\":\"/\"":                        true,

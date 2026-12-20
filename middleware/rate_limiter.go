@@ -43,7 +43,9 @@ var (
 	ErrExtractorError = echo.NewHTTPError(http.StatusForbidden, "error while extracting identifier")
 )
 
-// DefaultRateLimiterConfig defines default values for RateLimiterConfig
+// DefaultRateLimiterConfig defines default values for RateLimiterConfig.
+// The default identifier uses Context.RealIP(). Configure Echo#IPExtractor for
+// trusted proxies to keep clients behind a proxy in separate rate-limit buckets.
 var DefaultRateLimiterConfig = RateLimiterConfig{
 	Skipper: DefaultSkipper,
 	IdentifierExtractor: func(ctx echo.Context) (string, error) {
