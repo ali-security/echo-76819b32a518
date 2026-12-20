@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -16,8 +17,6 @@ import (
 
 	"github.com/labstack/echo/v4"
 )
-
-// TODO: Handle TLS proxy
 
 type (
 	// ProxyConfig defines the config for Proxy middleware.
@@ -131,44 +130,6 @@ var (
 	}
 )
 
-func proxyRaw(t *ProxyTarget, c echo.Context) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		in, _, err := c.Response().Hijack()
-		if err != nil {
-			c.Set("_error", fmt.Errorf("proxy raw, hijack error=%w, url=%s", err, t.URL))
-			return
-		}
-		defer in.Close()
-
-		out, err := net.Dial("tcp", t.URL.Host)
-		if err != nil {
-			c.Set("_error", echo.NewHTTPError(http.StatusBadGateway, fmt.Sprintf("proxy raw, dial error=%v, url=%s", err, t.URL)))
-			return
-		}
-		defer out.Close()
-
-		// Write header
-		err = r.Write(out)
-		if err != nil {
-			c.Set("_error", echo.NewHTTPError(http.StatusBadGateway, fmt.Sprintf("proxy raw, request header copy error=%v, url=%s", err, t.URL)))
-			return
-		}
-
-		errCh := make(chan error, 2)
-		cp := func(dst io.Writer, src io.Reader) {
-			_, err = io.Copy(dst, src)
-			errCh <- err
-		}
-
-		go cp(out, in)
-		go cp(in, out)
-		err = <-errCh
-		if err != nil && err != io.EOF {
-			c.Set("_error", fmt.Errorf("proxy raw, copy body error=%w, url=%s", err, t.URL))
-		}
-	})
-}
-
 // NewRandomBalancer returns a random proxy balancer.
 func NewRandomBalancer(targets []*ProxyTarget) ProxyBalancer {
 	b := randomBalancer{}
@@ -272,6 +233,8 @@ func (b *roundRobinBalancer) Next(c echo.Context) *ProxyTarget {
 // Proxy returns a Proxy middleware.
 //
 // Proxy middleware forwards the request to upstream server using a configured load balancing technique.
+// The unvalidated Forwarded header is removed. Configure Echo#IPExtractor to
+// validate proxy-supplied client identities before trusting X-Real-IP upstream.
 func Proxy(balancer ProxyBalancer) echo.MiddlewareFunc {
 	c := DefaultProxyConfig
 	c.Balancer = balancer
@@ -338,9 +301,8 @@ func ProxyWithConfig(config ProxyConfig) echo.MiddlewareFunc {
 			req.Header.Del(echo.HeaderXForwardedSsl)
 			req.Header.Del(echo.HeaderXForwardedProtocol)
 			req.Header.Del(echo.HeaderXUrlScheme)
-			if c.IsWebSocket() && req.Header.Get(echo.HeaderXForwardedFor) == "" { // For HTTP, it is automatically set by Go HTTP reverse proxy.
-				req.Header.Set(echo.HeaderXForwardedFor, c.RealIP())
-			}
+			// Do not forward an unvalidated parallel source of client identity and scheme.
+			req.Header.Del("Forwarded")
 
 			retries := config.RetryCount
 			for {
@@ -371,7 +333,8 @@ func ProxyWithConfig(config ProxyConfig) echo.MiddlewareFunc {
 				// Proxy
 				switch {
 				case c.IsWebSocket():
-					proxyRaw(tgt, c).ServeHTTP(res, req)
+					// ReverseProxy validates upgrades and closes both sides when a tunnel ends.
+					proxyHTTP(tgt, c, config).ServeHTTP(res, req)
 				case req.Header.Get(echo.HeaderAccept) == "text/event-stream":
 				default:
 					proxyHTTP(tgt, c, config).ServeHTTP(res, req)
@@ -401,7 +364,17 @@ func ProxyWithConfig(config ProxyConfig) echo.MiddlewareFunc {
 const StatusCodeContextCanceled = 499
 
 func proxyHTTP(tgt *ProxyTarget, c echo.Context, config ProxyConfig) http.Handler {
-	proxy := httputil.NewSingleHostReverseProxy(tgt.URL)
+	// The HTTP transport also handles WebSocket upgrades. Normalize WebSocket
+	// target schemes on a copy so shared balancer targets remain unchanged.
+	targetURL := *tgt.URL
+	switch targetURL.Scheme {
+	case "ws":
+		targetURL.Scheme = "http"
+	case "wss":
+		targetURL.Scheme = "https"
+	}
+	proxy := httputil.NewSingleHostReverseProxy(&targetURL)
+	isWebSocket := c.IsWebSocket()
 	proxy.ErrorHandler = func(resp http.ResponseWriter, req *http.Request, err error) {
 		desc := tgt.URL.String()
 		if tgt.Name != "" {
@@ -423,6 +396,67 @@ func proxyHTTP(tgt *ProxyTarget, c echo.Context, config ProxyConfig) http.Handle
 		}
 	}
 	proxy.Transport = config.Transport
-	proxy.ModifyResponse = config.ModifyResponse
-	return proxy
+	proxy.ModifyResponse = func(response *http.Response) error {
+		if config.ModifyResponse != nil {
+			if err := config.ModifyResponse(response); err != nil {
+				return err
+			}
+		}
+		if isWebSocket && response.StatusCode == http.StatusSwitchingProtocols {
+			if body, ok := response.Body.(io.ReadWriteCloser); ok {
+				// Hide backend CloseWrite after the user's hook, so a client EOF
+				// closes the tunnel even when the upstream ignores half-close.
+				response.Body = struct{ io.ReadWriteCloser }{body}
+			}
+		}
+		return nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isWebSocket {
+			w = proxyUpgradeResponseWriter{w}
+		}
+		proxy.ServeHTTP(w, r)
+	})
+}
+
+type proxyUpgradeResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w proxyUpgradeResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// Flush keeps streamed (declined upgrade) responses flushing on Go versions whose
+// ReverseProxy checks for http.Flusher instead of unwrapping the writer.
+func (w proxyUpgradeResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w proxyUpgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := hijackResponseWriter(w.ResponseWriter)
+	if err != nil {
+		return nil, nil, err
+	}
+	// WebSocket does not support TCP half-close. Hide CloseWrite so ReverseProxy
+	// closes both connections when either direction reaches EOF, rather than
+	// waiting indefinitely for an idle peer to close its other half.
+	return struct{ net.Conn }{conn}, rw, nil
+}
+
+// hijackResponseWriter hijacks the first http.Hijacker found by unwrapping w,
+// like http.ResponseController.Hijack (Go 1.20+) does.
+func hijackResponseWriter(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
+	for {
+		switch t := w.(type) {
+		case http.Hijacker:
+			return t.Hijack()
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return nil, nil, fmt.Errorf("%w", http.ErrNotSupported)
+		}
+	}
 }
